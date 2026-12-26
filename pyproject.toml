@@ -1,0 +1,10 @@
+[project]
+name = "coffee-lab"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = [
+    "altair>=5.4",
+    "marimo>=0.26.1",
+    "openpyxl>=3.1",
+    "pandas==3.0.2",
+]

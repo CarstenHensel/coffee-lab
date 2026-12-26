@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+__marimo__/
+.pytest_cache/
+.DS_Store
+.env
+dist/
+data/
+*.xlsx
+*.xls
+*.csv
