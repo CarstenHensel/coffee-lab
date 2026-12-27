@@ -15,13 +15,15 @@ app = marimo.App(width="full")
 @app.cell
 def _():
     import io
+    import json
     import re
+    import zipfile
     import pandas as pd
     import altair as alt
     import marimo as mo
 
     alt.data_transformers.disable_max_rows()
-    return alt, io, mo, pd, re
+    return alt, io, json, mo, pd, re, zipfile
 
 
 @app.cell
@@ -31,9 +33,13 @@ def _(mo):
         # Coffee Lab
         *Beanconqueror · AeroPress · brew analytics*
 
-        Upload a fresh **Beanconqueror Excel export (.xlsx)** each time you
-        want to update the dashboard. The workbook is read, not modified.
-        Filters apply to all sections. No coffee data are embedded in the notebook.
+        Upload a fresh **Beanconqueror backup (.zip or .json)** or **Excel export
+        (.xlsx)** to update the dashboard. Native backups are recommended because
+        they include bag opening dates and additional bean metadata.
+
+        Files are read, not modified. The backup's settings, credentials, images,
+        and other unrelated data are not used. No coffee data are embedded in the notebook.
+        Brew filters apply to charts; the bean catalogue includes all saved bags.
         """
     )
     return
@@ -41,13 +47,20 @@ def _(mo):
 
 @app.cell
 def _(mo):
-    upload = mo.ui.file(filetypes=[".xlsx"], kind="area", label="Beanconqueror export")
-    upload
-    return (upload,)
+    upload = mo.ui.file(
+        filetypes=[".zip", ".json", ".xlsx"], kind="area", label="Beanconqueror backup or Excel export"
+    )
+    timezone_picker = mo.ui.dropdown(
+        options=["America/Sao_Paulo", "Europe/Berlin", "UTC"],
+        value="America/Sao_Paulo",
+        label="Time zone for native backup dates",
+    )
+    mo.vstack([upload, timezone_picker])
+    return timezone_picker, upload
 
 
 @app.cell
-def _(io, pd, re):
+def _(io, json, pd, re, zipfile):
     def col(frame, name, default=None):
         """Get a column, returning aligned missing values if not exported."""
         if name in frame.columns:
@@ -99,14 +112,244 @@ def _(io, pd, re):
             .astype("string")
         )
 
-    def load_export(contents):
-        """Read the export, join by immutable bean ID, and normalize units."""
-        with pd.ExcelFile(io.BytesIO(contents), engine="openpyxl") as workbook:
-            required = {"Brews", "Beans"}
-            if not required.issubset(workbook.sheet_names):
-                raise ValueError("Expected sheets Brews and Beans in a Beanconqueror export.")
-            raw = pd.read_excel(workbook, sheet_name="Brews")
-            beans = pd.read_excel(workbook, sheet_name="Beans")
+    def elevation_metres(value):
+        """Parse a positive elevation in metres, or the midpoint of a stated range.
+
+        Accept common thousands separators and optional m / masl notation.
+        Reject unrecognized units, open-ended ranges and ambiguous free text.
+        """
+        if pd.isna(value):
+            return None
+        text = str(value).strip().lower().replace("\u00a0", " ").replace("\u202f", " ")
+        parts = re.split(r"\s*(?:[-–—]|\bto\b)\s*", text)
+        if not 1 <= len(parts) <= 2:
+            return None
+        values = []
+        for part in parts:
+            part = re.sub(r"\s*(?:m\.?\s*a\.?\s*s\.?\s*l\.?|metres?|meters?|metros?|m)\s*$", "", part).strip()
+            if re.fullmatch(r"\d{1,3}(?:[ ,. ]\d{3})+", part):
+                part = re.sub(r"[ ,.]", "", part)
+            elif re.fullmatch(r"\d+(?:[.,]\d+)?", part):
+                part = part.replace(",", ".")
+            else:
+                return None
+            number = float(part)
+            if not 0 < number <= 9000:
+                return None
+            values.append(number)
+        if len(values) == 2 and values[1] < values[0]:
+            return None
+        return sum(values) / len(values)
+
+    def certification(value):
+        """Interpret explicitly entered status or certification name, not absence."""
+        if pd.isna(value):
+            return None
+        text = str(value).strip().casefold()
+        if text in {"", "-", "unknown", "not recorded", "not specified", "n/a", "na", "nan",
+                    "not known", "desconhecido", "não informado", "nao informado", "unspecified", "not applicable", "not available", "not disclosed", "not sure", "não sei", "nao sei", "?"}:
+            return None
+        if text in {"no", "não", "nao", "none", "false", "0", "0.0", "uncertified", "not certified",
+                    "no certification", "no certificate", "no certifications", "sem certificação", "sem certificacao"}:
+            return "No"
+        # Nonempty named certification is a recorded claim, not independent verification.
+        return "Yes"
+
+    def detailed_origins(beans):
+        """Preserve component-level origin data and derive conservative bag summaries."""
+        component_columns = {}
+        for column in beans.columns:
+            match = re.fullmatch(r"(\d+)\. (.+)", str(column))
+            if match:
+                component_columns.setdefault(int(match[1]), {})[match[2]] = column
+
+        rows = []
+        for _, row in beans.iterrows():
+            components = []
+            for _, fields in sorted(component_columns.items()):
+                info = {field: row.get(column) for field, column in fields.items()}
+                # Repeated empty Excel columns do not represent extra blend components.
+                meaningful = False
+                for field, value in info.items():
+                    if field == "Bean certification":
+                        meaningful |= certification(value) is not None
+                    elif not pd.isna(value):
+                        meaningful |= str(value).strip().casefold() not in {
+                            "", "-", "unknown", "none", "nan", "n/a", "0", "0.0"
+                        }
+                if meaningful:
+                    components.append(info)
+            mix = row.get("Blend")
+            is_blend = not pd.isna(mix) and str(mix).strip().casefold() == "blend"
+            # A quantitative elevation for a blend would need actual component weights
+            # and representative elevations. Retain raw text but don't invent a mean.
+            elevation = None
+            if len(components) == 1 and not is_blend:
+                elevation = elevation_metres(components[0].get("Elevation"))
+
+            statuses = [certification(info.get("Bean certification")) for info in components]
+            recorded = [status for status in statuses if status is not None]
+            if not recorded:
+                status = None
+            elif len(recorded) != len(statuses) or (is_blend and len(components) < 2):
+                status = "Partial / unknown"
+            elif len(set(recorded)) > 1:
+                status = "Mixed"
+            else:
+                status = recorded[0]
+            cert_names = [
+                str(info["Bean certification"]).strip()
+                for info in components if certification(info.get("Bean certification")) is not None
+            ]
+            rows.append({
+                "elevation_m": elevation,
+                "certification_status": status,
+                "certification_raw": " / ".join(dict.fromkeys(cert_names)) or None,
+            })
+        return pd.DataFrame(rows, index=beans.index, columns=[
+            "elevation_m", "certification_status", "certification_raw"
+        ])
+
+    def native_frames(contents, filename, timezone):
+        """Adapt native backup records to the same fields used for Excel.
+
+        Only BEANS, BREWS, MILL and PREPARATION are read for analysis. Never
+        extract archive members to disk or use the backup's SETTINGS.
+        """
+        if filename.lower().endswith(".zip"):
+            with zipfile.ZipFile(io.BytesIO(contents)) as archive:
+                members = [
+                    member for member in archive.infolist()
+                    if not member.is_dir()
+                    and member.filename.replace("\\", "/").rsplit("/", 1)[-1].lower() == "beanconqueror.json"
+                ]
+                if len(members) != 1:
+                    raise ValueError("Expected exactly one Beanconqueror.json in the backup ZIP.")
+                if members[0].file_size > 50_000_000:
+                    raise ValueError("The JSON database exceeds the 50 MB import limit.")
+                contents = archive.read(members[0])
+        if len(contents) > 50_000_000:
+            raise ValueError("The JSON database exceeds the 50 MB import limit.")
+        backup = json.loads(contents.decode("utf-8-sig"))
+        if not isinstance(backup, dict):
+            raise ValueError("Expected a Beanconqueror JSON database.")
+        for key in ("BEANS", "BREWS"):
+            if key not in backup or not isinstance(backup[key], list):
+                raise ValueError(f"Expected a {key} record list in the native backup.")
+
+        def records(key):
+            values = backup.get(key, [])
+            if not isinstance(values, list) or any(not isinstance(v, dict) for v in values):
+                raise ValueError(f"Invalid {key} record list.")
+            return values
+
+        def identifier(record):
+            config = record.get("config") or {}
+            return config.get("uuid")
+
+        def local_date(value):
+            # ISO timestamps represent instants; date-only / naive values are
+            # already local calendar dates in older exports.
+            if not value:
+                return pd.NaT
+            try:
+                ts = pd.Timestamp(value)
+                return ts.tz_convert(timezone).tz_localize(None) if ts.tzinfo else ts
+            except (ValueError, TypeError, OverflowError):
+                return pd.NaT
+
+        def brew_date(record):
+            stamp = (record.get("config") or {}).get("unix_timestamp")
+            try:
+                if stamp is None or float(stamp) <= 0:
+                    return pd.NaT
+                return pd.to_datetime(float(stamp), unit="s", utc=True).tz_convert(timezone).tz_localize(None)
+            except (ValueError, TypeError, OverflowError):
+                return pd.NaT
+
+        def mass(record, quantity, unit):
+            # Do not silently interpret a measured volume (mL) as mass (g).
+            return record.get(quantity) if str(record.get(unit, "")).lower() in {"gr", "g"} else None
+
+        def duration(record):
+            try:
+                return float(record.get("brew_time") or 0) + float(record.get("brew_time_milliseconds") or 0) / 1000
+            except (ValueError, TypeError):
+                return None
+
+        bean_records = records("BEANS")
+        bean_by_id = {identifier(b): b for b in bean_records if identifier(b)}
+        mill_by_id = {identifier(m): m.get("name") for m in records("MILL") if identifier(m)}
+        method_by_id = {identifier(m): m.get("name") for m in records("PREPARATION") if identifier(m)}
+
+        bean_rows = []
+        for bean in bean_records:
+            row = {
+                "Bean Id": identifier(bean),
+                "Name": bean.get("name"),
+                "Roaster": bean.get("roaster"),
+                "Roast date": local_date(bean.get("roastingDate")),
+                "Degree of Roast": bean.get("roast_range"),
+                "Blend": bean.get("beanMix"),
+                "Weight": bean.get("weight"),
+                "Cost": bean.get("cost"),
+                "Open date": local_date(bean.get("openDate")),
+                "Purchase date": local_date(bean.get("buyDate")),
+                "Frozen date": local_date(bean.get("frozenDate")),
+                "Thawed date": local_date(bean.get("unfrozenDate")),
+                "Best before date": local_date(bean.get("bestDate")),
+                "CO2e kg/kg": bean.get("co2e_kg"),
+            }
+            for i, info in enumerate(bean.get("bean_information") or [], start=1):
+                if isinstance(info, dict):
+                    for source, target in [
+                        ("country", "Country"), ("region", "Region"), ("processing", "Processing"),
+                        ("farm", "Farm"), ("farmer", "Farmer"), ("variety", "Variety"),
+                        ("elevation", "Elevation"), ("certification", "Bean certification"),
+                        ("percentage", "Percentage"),
+                    ]:
+                        row[f"{i}. {target}"] = info.get(source)
+            bean_rows.append(row)
+        beans = pd.DataFrame(bean_rows) if bean_rows else pd.DataFrame(columns=["Bean Id"])
+
+        brew_rows = []
+        for brew in records("BREWS"):
+            bean = bean_by_id.get(brew.get("bean"), {})
+            brew_rows.append({
+                "Bean Id": brew.get("bean"),
+                "Bean Type": bean.get("name"),
+                "Preparation method": method_by_id.get(brew.get("method_of_preparation")),
+                "Grinder": mill_by_id.get(brew.get("mill")),
+                "Creation Date": brew_date(brew),
+                "Ground Coffee (gr)": brew.get("grind_weight"),
+                "Amount of water": mass(brew, "brew_quantity", "brew_quantity_type"),
+                "Beverage quantity": mass(brew, "brew_beverage_quantity", "brew_beverage_quantity_type"),
+                "Grind Setting": brew.get("grind_size"),
+                "Brew Temperature": brew.get("brew_temperature"),
+                "Time": duration(brew),
+                "Rating": brew.get("rating"),
+                "Notes": brew.get("note"),
+                # Matches Beanconqueror Excel export: archived is the bean's finished flag.
+                "Archived": bean.get("finished", False),
+            })
+        raw = pd.DataFrame(brew_rows) if brew_rows else pd.DataFrame(
+            columns=["Bean Id", "Creation Date", "Rating"]
+        )
+        return raw, beans
+
+    def load_export(contents, filename="export.xlsx", timezone="America/Sao_Paulo"):
+        """Read either export format, join by immutable bean ID, and normalize units."""
+        if filename.lower().endswith((".zip", ".json")):
+            raw, beans = native_frames(contents, filename, timezone)
+        elif filename.lower().endswith(".xlsx"):
+            with pd.ExcelFile(io.BytesIO(contents), engine="openpyxl") as workbook:
+                required = {"Brews", "Beans"}
+                if not required.issubset(workbook.sheet_names):
+                    raise ValueError("Expected sheets Brews and Beans in a Beanconqueror export.")
+                raw = pd.read_excel(workbook, sheet_name="Brews")
+                beans = pd.read_excel(workbook, sheet_name="Beans")
+        else:
+            raise ValueError("Choose a .zip, .json, or .xlsx Beanconqueror export.")
         if "Bean Id" not in raw or "Bean Id" not in beans:
             raise ValueError("The export is missing Bean Id; the brew-to-bean join cannot be made safely.")
         if "Creation Date" not in raw or "Rating" not in raw:
@@ -120,15 +363,28 @@ def _(io, pd, re):
         b["roast_level"] = numeric(col(beans, "Degree of Roast"), positive=True)
         b["bag_weight_g"] = numeric(col(beans, "Weight"), positive=True)
         b["bag_price"] = numeric(col(beans, "Cost"), positive=True)
-        # Optional in future export versions; absent in the supplied workbook.
+        # Optional for Excel; available in the native backup.
         opened = next(
             (c for c in ["Open date", "Opened date", "Opening date", "Bag open date", "Open Date"] if c in beans),
             None,
         )
         b["open_date"] = dates(col(beans, opened)) if opened else pd.NaT
+        b["purchase_date"] = dates(col(beans, "Purchase date"))
+        b["frozen_date"] = dates(col(beans, "Frozen date"))
+        b["thawed_date"] = dates(col(beans, "Thawed date"))
+        b["best_before_date"] = dates(col(beans, "Best before date"))
+        b["co2e_kg"] = numeric(col(beans, "CO2e kg/kg"), positive=True)
         b["country"] = origins(beans, "Country")
         b["region"] = origins(beans, "Region")
         b["processing"] = origins(beans, "Processing")
+        b["farm"] = origins(beans, "Farm")
+        b["farmer"] = origins(beans, "Farmer")
+        b["variety"] = origins(beans, "Variety")
+        b["elevation_raw"] = origins(beans, "Elevation")
+        detail = detailed_origins(beans)
+        b["elevation_m"] = pd.to_numeric(detail["elevation_m"], errors="coerce").astype(float)
+        b["certification_status"] = detail["certification_status"].astype("string")
+        b["certification_raw"] = detail["certification_raw"].astype("string")
         b["price_per_100g"] = 100 * b["bag_price"] / b["bag_weight_g"]
         b = b.dropna(subset=["bean_id"]).drop_duplicates("bean_id", keep="last")
 
@@ -163,29 +419,55 @@ def _(io, pd, re):
         # Calendar days, not rounded 24-hour periods.
         calculated_age = (d["date"].dt.normalize() - d["roast_date"].dt.normalize()).dt.days
         calculated_age = calculated_age.where(calculated_age >= 0)
-        d["bean_age_days"] = calculated_age.combine_first(d["age_export"].where(d["age_export"] > 0))
-        opened_date = pd.to_datetime(d["open_date"], errors="coerce")
-        d["days_open"] = (d["date"].dt.normalize() - opened_date.dt.normalize()).dt.days
-        d["days_open"] = d["days_open"].where(d["days_open"] >= 0)
+        d["bean_age_days"] = calculated_age.where(calculated_age.notna(), d["age_export"].where(d["age_export"] > 0))
+        for source, target in [
+            ("open_date", "days_open"),
+            ("purchase_date", "days_since_purchase"),
+            ("thawed_date", "days_since_thaw"),
+        ]:
+            event = pd.to_datetime(d[source], errors="coerce")
+            age = (d["date"].dt.normalize() - event.dt.normalize()).dt.days
+            d[target] = age.where(age >= 0)
         d["cost_per_brew"] = d["dose_g"] * d["bag_price"] / d["bag_weight_g"]
+        d["co2e_per_brew_g"] = d["dose_g"] * d["co2e_kg"]
         return d.sort_values("date", na_position="last").reset_index(drop=True), b
 
-    return (load_export,)
+    def taste_statistics(frame, group, weighting="Equal weight per bag"):
+        """Summarize ratings by group, optionally giving each distinct bag equal weight."""
+        data = frame.dropna(subset=[group, "rating"])
+        data = data.loc[data[group] != "Not recorded"]
+        if weighting == "Equal weight per bag":
+            data = data.dropna(subset=["bean_id"])
+        if data.empty:
+            return pd.DataFrame(columns=[group, "mean", "n", "bags", "minimum", "maximum"])
+        stats = data.groupby(group, dropna=True).agg(
+            mean=("rating", "mean"), n=("rating", "count"),
+            bags=("bean_id", "nunique"), minimum=("rating", "min"), maximum=("rating", "max")
+        ).reset_index()
+        if weighting == "Equal weight per bag":
+            per_bag = data.groupby([group, "bean_id"], dropna=True)["rating"].mean()
+            group_means = per_bag.groupby(level=0).mean()
+            stats["mean"] = stats[group].map(group_means)
+        return stats
+
+    return load_export, taste_statistics
 
 
 @app.cell
-def _(load_export, mo, upload):
+def _(load_export, mo, timezone_picker, upload):
     mo.stop(
         not upload.value,
-        mo.md("**Start here:** select an Excel export above. Your charts will appear automatically."),
+        mo.md("**Start here:** select a Beanconqueror backup or Excel export above. Your charts will appear automatically."),
     )
     try:
-        brews, bags = load_export(upload.value[0].contents)
+        brews, bags = load_export(
+            upload.value[0].contents, upload.value[0].name, timezone_picker.value
+        )
         _error = None
     except Exception as _exc:
         _error = str(_exc)
         brews, bags = None, None
-    mo.stop(_error is not None, mo.md(f"**Could not read workbook:** {_error}"))
+    mo.stop(_error is not None, mo.md(f"**Could not read export:** {_error}"))
     mo.md(
         f"Loaded **{len(brews)} brews** and **{len(bags)} bean records** "
         f"from `{upload.value[0].name}`."
@@ -212,7 +494,7 @@ def _(brews, mo):
         value="All dates",
         label="Period",
     )
-    archived_filter = mo.ui.checkbox(value=False, label="Include archived brews")
+    archived_filter = mo.ui.checkbox(value=True, label="Include brews from archived beans")
     mo.vstack([
         mo.md("## Filters\nLeave a multi-select empty to include all values."),
         mo.hstack([bean_filter, method_filter, grinder_filter], widths="equal", gap=1),
@@ -244,7 +526,7 @@ def _(archived_filter, bean_filter, brews, grinder_filter, method_filter, pd, pe
 
 
 @app.cell
-def _(alt, mo, pd):
+def _(alt, mo, pd, taste_statistics):
     def fmt(value, digits=1, prefix="", suffix=""):
         return "—" if pd.isna(value) else f"{prefix}{value:,.{digits}f}{suffix}"
 
@@ -282,14 +564,14 @@ def _(alt, mo, pd):
             note += " — not enough variation to infer an optimum."
         return mo.vstack([dots, mo.md(f"*{note}*")])
 
-    def rating_by(frame, group, label):
-        data = frame.loc[frame[group] != "Not recorded"].dropna(subset=[group, "rating"])
-        if data.empty:
+    def rating_by(frame, group, label, weighting="Equal weight per bag"):
+        stats = taste_statistics(frame, group, weighting)
+        if stats.empty:
             return empty(f"No rated brews with recorded {label.lower()}.")
-        stats = data.groupby(group, dropna=True)["rating"].agg(
-            mean="mean", n="count", minimum="min", maximum="max"
-        ).reset_index()
-        stats["group_label"] = stats[group].astype(str) + " (n=" + stats["n"].astype(str) + ")"
+        stats["group_label"] = (
+            stats[group].astype(str) + " (" + stats["bags"].astype(str)
+            + " bags, " + stats["n"].astype(str) + " brews)"
+        )
         bars = alt.Chart(stats).mark_bar(color="#B87842", cornerRadiusEnd=4).encode(
             y=alt.Y("group_label:N", title=None, sort="-x"),
             x=alt.X("mean:Q", title="Mean rating / 10", scale=alt.Scale(domain=[0, 10])),
@@ -297,14 +579,42 @@ def _(alt, mo, pd):
                 alt.Tooltip(field=group, type="nominal", title=label),
                 alt.Tooltip("mean:Q", title="Mean", format=".2f"),
                 alt.Tooltip("n:Q", title="Rated brews"),
-                alt.Tooltip("minimum:Q", title="Min"),
-                alt.Tooltip("maximum:Q", title="Max"),
+                alt.Tooltip("bags:Q", title="Distinct bean bags"),
+                alt.Tooltip("minimum:Q", title="Min brew rating"),
+                alt.Tooltip("maximum:Q", title="Max brew rating"),
             ],
         )
         return mo.vstack([
             bars.properties(width="container", height=max(95, len(stats)*34)),
-            mo.md("Hover for sample counts and ranges; a high average based on one brew is not strong evidence."),
+            mo.md(f"Weighting: {weighting}. Repeated brews of one bag are not independent "
+                  "samples of a country, region or certification."),
         ])
+
+    def elevation_plot(frame):
+        measured = frame.dropna(subset=["bean_id", "elevation_m", "rating"])
+        if measured.empty:
+            return empty("No rated single-origin bags with a usable growing elevation.")
+        data = measured.groupby("bean_id", dropna=True).agg(
+            bean=("bean", "first"), elevation_m=("elevation_m", "first"),
+            elevation_raw=("elevation_raw", "first"), mean=("rating", "mean"),
+            n=("rating", "count"), country=("country", "first"),
+        ).reset_index(drop=True)
+        chart = alt.Chart(data).mark_circle(size=95, opacity=0.75).encode(
+            x=alt.X("elevation_m:Q", title="Growing elevation (m)", scale=alt.Scale(zero=False)),
+            y=alt.Y("mean:Q", title="Mean bag rating / 10", scale=alt.Scale(domain=[0, 10])),
+            color=alt.Color("country:N", title="Country"),
+            tooltip=[
+                alt.Tooltip("bean:N", title="Bean"),
+                alt.Tooltip("elevation_raw:N", title="Elevation as logged"),
+                alt.Tooltip("elevation_m:Q", title="Elevation used (m)", format=".0f"),
+                alt.Tooltip("mean:Q", title="Mean rating", format=".2f"),
+                alt.Tooltip("n:Q", title="Rated brews"),
+            ],
+        ).properties(width="container", height=290).interactive()
+        note = f"{len(data)} distinct bean bags · {data['elevation_m'].nunique()} distinct elevations"
+        if data["elevation_m"].nunique() < 2:
+            note += " — not enough variation for comparison."
+        return mo.vstack([chart, mo.md(f"*{note}*")])
 
     def weekly(frame):
         x = frame.dropna(subset=["date"]).copy()
@@ -367,7 +677,7 @@ def _(alt, mo, pd):
             ],
         ).properties(width="container", height=230)
 
-    return distribution, empty, fmt, monthly_cost, rating_by, scatter, timeline, weekly
+    return distribution, elevation_plot, empty, fmt, monthly_cost, rating_by, scatter, timeline, weekly
 
 
 @app.cell
@@ -432,11 +742,19 @@ def _(parameter_picker, parameters, scatter, selected):
 @app.cell
 def _(mo, scatter, selected):
     mo.vstack([
-        mo.md("## Freshness\nCalendar days since roasting or opening. Opening dates are not present in all export versions."),
+        mo.md(
+            "## Freshness\nCalendar days since roasting, opening, purchase and thawing. "
+            "Native backups include these dates when recorded; missing dates are not inferred. "
+            "Age since roasting includes frozen time and is not a measure of effective staling."
+        ),
         mo.md("### Since roasting"),
         scatter(selected, "bean_age_days", "Days since roasting"),
         mo.md("### Since opening"),
         scatter(selected, "days_open", "Days since opening"),
+        mo.md("### Since purchase"),
+        scatter(selected, "days_since_purchase", "Days since purchase"),
+        mo.md("### Since thawing"),
+        scatter(selected, "days_since_thaw", "Days since thawing"),
     ])
     return
 
@@ -450,21 +768,66 @@ def _(mo):
         "Country / blend": ("country", "Country"),
         "Region / blend": ("region", "Region"),
         "Processing / blend": ("processing", "Processing method"),
+        "Variety / blend": ("variety", "Variety"),
+        "Certification status (as logged)": ("certification_status", "Certification status"),
     }
     taste_picker = mo.ui.dropdown(
         options=list(taste_groups), value="Coffee bean", label="Group ratings by"
     )
+    taste_weight = mo.ui.dropdown(
+        options=["Equal weight per bag", "Every rated brew"],
+        value="Equal weight per bag",
+        label="Weight ratings by",
+    )
     mo.vstack([
         mo.md("## Personal taste profile"),
-        taste_picker,
+        mo.hstack([taste_picker, taste_weight], widths="equal"),
     ])
-    return taste_groups, taste_picker
+    return taste_groups, taste_picker, taste_weight
 
 
 @app.cell
-def _(rating_by, selected, taste_groups, taste_picker):
+def _(rating_by, selected, taste_groups, taste_picker, taste_weight):
     _group, _label = taste_groups[taste_picker.value]
-    rating_by(selected, _group, _label)
+    rating_by(selected, _group, _label, taste_weight.value)
+    return
+
+
+@app.cell
+def _(elevation_plot, mo, selected):
+    mo.vstack([
+        mo.md("### Rating versus growing elevation"),
+        elevation_plot(selected),
+        mo.md(
+            "One point per bag, showing the mean of its filtered rated brews. Ranges "
+            "are represented by their midpoint for a single reported origin, and the "
+            "original value remains in the tooltip. Blends and ambiguous elevations are "
+            "excluded from the numeric plot. Compare within origin and preparation method "
+            "where possible; these are exploratory associations, not causal effects."
+        ),
+    ])
+    return
+
+
+@app.cell
+def _(bags, mo):
+    _columns = {
+        "bag_name": "Bean", "roaster": "Roaster", "country": "Country",
+        "region": "Region", "farm": "Farm", "farmer": "Farmer", "variety": "Variety",
+        "processing": "Processing", "elevation_raw": "Elevation as logged",
+        "elevation_m": "Elevation for plots (m)", "certification_raw": "Certification as logged",
+        "certification_status": "Certification status",
+    }
+    _catalogue = bags[list(_columns)].rename(columns=_columns).sort_values("Bean")
+    mo.vstack([
+        mo.md("## Bean catalogue"),
+        mo.md(
+            "All saved bags, including those not brewed yet. Certification is based on what "
+            "you entered, not independently verified. Blank/unknown is missing, not No; "
+            "blends can be mixed or partially documented."
+        ),
+        mo.ui.table(_catalogue, selection=None, page_size=10),
+    ])
     return
 
 
@@ -489,6 +852,25 @@ def _(fmt, mo, monthly_cost, scatter, selected):
 
 
 @app.cell
+def _(fmt, mo, selected):
+    _known = int(selected["co2e_per_brew_g"].count())
+    mo.vstack([
+        mo.md("## Recorded coffee footprint"),
+        mo.md(
+            f"Estimated emissions allocated to recorded coffee doses: "
+            f"**{fmt(selected['co2e_per_brew_g'].sum(min_count=1), 1, suffix=' g CO₂e')}** "
+            f"({_known} of {len(selected)} brews with known bean intensity)."
+        ),
+        mo.md(
+            "Uses the bean's recorded kg CO₂e/kg coffee × dry coffee dose. "
+            "It reflects only the boundary of the entered bean estimate, not the whole cup. "
+            "Zero/unset values are not interpreted as zero emissions."
+        ),
+    ])
+    return
+
+
+@app.cell
 def _(fmt, mo, pd, selected):
     _fields = {
         "rating": "Rating",
@@ -500,6 +882,11 @@ def _(fmt, mo, pd, selected):
         "beverage_g": "Beverage (g)",
         "bean_age_days": "Days since roasting",
         "days_open": "Days since opening",
+        "days_since_purchase": "Days since purchase",
+        "days_since_thaw": "Days since thawing",
+        "co2e_kg": "Recorded bean intensity (kg CO₂e/kg)",
+        "elevation_m": "Usable growing elevation (m)",
+        "certification_status": "Certification status (at least partly recorded)",
         "price_per_100g": "Price per 100 g",
         "cost_per_brew": "Estimated bean cost",
     }
@@ -519,7 +906,9 @@ def _(fmt, mo, pd, selected):
             "Zero temperature, water, dose, beverage yield and brew time are treated as unrecorded. "
             "Ratings outside 1–10 (including zero) are treated as unrecorded. "
             "A roast date is preferred for freshness; the exported Bean Age is used as a fallback "
-            "when positive. A zero grind setting is retained because zero may be valid."
+            "when positive. A zero grind setting is retained because zero may be valid. "
+            "Native quantities measured in mL or with no unit are excluded from mass-based analysis; "
+            "Excel exports lack units, so quantities are assumed to be in grams."
         ),
     ])
     return
@@ -542,12 +931,19 @@ def _(mo, selected):
         "rating": "Rating",
         "bean_age_days": "Roast age (d)",
         "days_open": "Open age (d)",
+        "open_date": "Opened",
+        "purchase_date": "Purchased",
+        "frozen_date": "Frozen",
+        "thawed_date": "Thawed",
+        "best_before_date": "Best before",
+        "co2e_kg": "kg CO₂e/kg",
+        "co2e_per_brew_g": "Allocated g CO₂e",
         "cost_per_brew": "Cost (R$)",
         "notes": "Notes",
     }
     _display = selected.sort_values("date", ascending=False)[list(_table_columns)].rename(
         columns=_table_columns
-    ).round({"Water / coffee": 2, "Cost (R$)": 2})
+    ).round({"Water / coffee": 2, "Cost (R$)": 2, "Allocated g CO₂e": 1})
     mo.vstack([
         mo.md("## Brew explorer"),
         mo.ui.table(_display, selection=None, page_size=10),

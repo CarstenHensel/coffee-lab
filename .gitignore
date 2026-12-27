@@ -9,3 +9,6 @@ data/
 *.xlsx
 *.xls
 *.csv
+# Native Beanconqueror backups may contain settings and credentials.
+*.zip
+*[Bb]ean[Cc]onqueror*.json
