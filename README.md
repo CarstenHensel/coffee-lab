@@ -22,8 +22,11 @@ Excel dates are used as exported.
 Taste-group rankings can weight all rated brews equally or weight all
 distinct bags equally (default), to avoid over-representing frequently
 brewed bags. The elevation chart uses one mean rating per distinct bag,
-numeric metres or range midpoints for single reported origins only.
-Blends and ambiguous units are excluded from this numerical chart.
+using numeric metres or range midpoints. A blend with one reported
+elevation is retained and marked separately. When documented components
+have different values, no combined elevation is invented. Partial origin
+coverage is optional in the plot; unparseable or ambiguous values are
+excluded. The bean catalogue explains the elevation basis.
 Blank or unknown certification is not interpreted as No; named
 certifications are recorded claims, not independently verified.
 

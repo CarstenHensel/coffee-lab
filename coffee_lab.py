@@ -210,11 +210,35 @@ def _(io, json, pd, re, zipfile):
                     components.append(info)
             mix = row.get("Blend")
             is_blend = not pd.isna(mix) and str(mix).strip().casefold() == "blend"
-            # A quantitative elevation for a blend would need actual component weights
-            # and representative elevations. Retain raw text but don't invent a mean.
+            # Parse the recorded elevation independently of the blend flag. A blend
+            # can have a single advertised elevation (or the same elevation for all
+            # recorded origins). Distinguish this from a verified single-origin
+            # measurement, and never invent an average across unequal origins.
+            logged_elevations = []
+            for info in components:
+                value = info.get("Elevation")
+                if not pd.isna(value) and str(value).strip().casefold() not in {
+                    "", "-", "unknown", "none", "nan", "n/a", "not recorded"
+                }:
+                    logged_elevations.append(value)
+            parsed_elevations = [elevation_metres(value) for value in logged_elevations]
             elevation = None
-            if len(components) == 1 and not is_blend:
-                elevation = elevation_metres(components[0].get("Elevation"))
+            if not logged_elevations:
+                elevation_basis = "Not recorded"
+            elif any(value is None for value in parsed_elevations):
+                elevation_basis = "Unparseable or ambiguous"
+            elif len(set(parsed_elevations)) > 1:
+                elevation_basis = "Different origin elevations"
+            else:
+                elevation = parsed_elevations[0]
+                if len(logged_elevations) < len(components):
+                    elevation_basis = "Partial origin coverage"
+                elif len(components) > 1:
+                    elevation_basis = "Same plotted value across origins"
+                elif is_blend:
+                    elevation_basis = "Blend: single reported value"
+                else:
+                    elevation_basis = "Single reported origin"
 
             statuses = [certification(info.get("Bean certification")) for info in components]
             recorded = [status for status in statuses if status is not None]
@@ -232,11 +256,12 @@ def _(io, json, pd, re, zipfile):
             ]
             rows.append({
                 "elevation_m": elevation,
+                "elevation_basis": elevation_basis,
                 "certification_status": status,
                 "certification_raw": " / ".join(dict.fromkeys(cert_names)) or None,
             })
         return pd.DataFrame(rows, index=beans.index, columns=[
-            "elevation_m", "certification_status", "certification_raw"
+            "elevation_m", "elevation_basis", "certification_status", "certification_raw"
         ])
 
     def native_frames(contents, filename, timezone):
@@ -413,6 +438,7 @@ def _(io, json, pd, re, zipfile):
         b["elevation_raw"] = origins(beans, "Elevation")
         detail = detailed_origins(beans)
         b["elevation_m"] = pd.to_numeric(detail["elevation_m"], errors="coerce").astype(float)
+        b["elevation_basis"] = detail["elevation_basis"].astype("string")
         b["certification_status"] = detail["certification_status"].astype("string")
         b["certification_raw"] = detail["certification_raw"].astype("string")
         b["price_per_100g"] = 100 * b["bag_price"] / b["bag_weight_g"]
@@ -620,22 +646,27 @@ def _(alt, mo, pd, taste_statistics):
                   "samples of a country, region or certification."),
         ])
 
-    def elevation_plot(frame):
+    def elevation_plot(frame, include_partial=False):
         measured = frame.dropna(subset=["bean_id", "elevation_m", "rating"])
+        if not include_partial:
+            measured = measured.loc[measured["elevation_basis"] != "Partial origin coverage"]
         if measured.empty:
-            return empty("No rated single-origin bags with a usable growing elevation.")
+            return empty("No rated bags with a usable reported elevation under these filters.")
         data = measured.groupby("bean_id", dropna=True).agg(
             bean=("bean", "first"), elevation_m=("elevation_m", "first"),
-            elevation_raw=("elevation_raw", "first"), mean=("rating", "mean"),
+            elevation_raw=("elevation_raw", "first"),
+            elevation_basis=("elevation_basis", "first"), mean=("rating", "mean"),
             n=("rating", "count"), country=("country", "first"),
         ).reset_index(drop=True)
-        chart = alt.Chart(data).mark_circle(size=95, opacity=0.75).encode(
+        chart = alt.Chart(data).mark_point(size=95, filled=True, opacity=0.75).encode(
             x=alt.X("elevation_m:Q", title="Growing elevation (m)", scale=alt.Scale(zero=False)),
             y=alt.Y("mean:Q", title="Mean bag rating / 10", scale=alt.Scale(domain=[0, 10])),
             color=alt.Color("country:N", title="Country"),
+            shape=alt.Shape("elevation_basis:N", title="Elevation basis"),
             tooltip=[
                 alt.Tooltip("bean:N", title="Bean"),
                 alt.Tooltip("elevation_raw:N", title="Elevation as logged"),
+                alt.Tooltip("elevation_basis:N", title="Elevation basis"),
                 alt.Tooltip("elevation_m:Q", title="Elevation used (m)", format=".0f"),
                 alt.Tooltip("mean:Q", title="Mean rating", format=".2f"),
                 alt.Tooltip("n:Q", title="Rated brews"),
@@ -824,16 +855,25 @@ def _(rating_by, selected, taste_groups, taste_picker, taste_weight):
 
 
 @app.cell
-def _(elevation_plot, mo, selected):
+def _(mo):
+    include_partial_elevations = mo.ui.checkbox(
+        value=False, label="Include elevations with partial origin coverage"
+    )
+    mo.vstack([mo.md("### Rating versus growing elevation"), include_partial_elevations])
+    return (include_partial_elevations,)
+
+
+@app.cell
+def _(elevation_plot, include_partial_elevations, mo, selected):
     mo.vstack([
-        mo.md("### Rating versus growing elevation"),
-        elevation_plot(selected),
+        elevation_plot(selected, include_partial=include_partial_elevations.value),
         mo.md(
-            "One point per bag, showing the mean of its filtered rated brews. Ranges "
-            "are represented by their midpoint for a single reported origin, and the "
-            "original value remains in the tooltip. Blends and ambiguous elevations are "
-            "excluded from the numeric plot. Compare within origin and preparation method "
-            "where possible; these are exploratory associations, not causal effects."
+            "One point per bag, showing the mean of its filtered rated brews. "
+            "Ranges use their midpoint. A single reported value for a blend is "
+            "included and marked separately; it is not necessarily representative of "
+            "all components. Different recorded elevations or ambiguous units cannot "
+            "be combined into one point. Partially documented multi-origin bags are "
+            "optional. These are exploratory associations, not causal effects."
         ),
     ])
     return
@@ -845,7 +885,8 @@ def _(bags, mo):
         "bag_name": "Bean", "roaster": "Roaster", "country": "Country",
         "region": "Region", "farm": "Farm", "farmer": "Farmer", "variety": "Variety",
         "processing": "Processing", "elevation_raw": "Elevation as logged",
-        "elevation_m": "Elevation for plots (m)", "certification_raw": "Certification as logged",
+        "elevation_m": "Converted elevation (m)", "elevation_basis": "Elevation basis",
+        "certification_raw": "Certification as logged",
         "certification_status": "Certification status",
     }
     _catalogue = bags[list(_columns)].rename(columns=_columns).sort_values("Bean")
@@ -854,7 +895,8 @@ def _(bags, mo):
         mo.md(
             "All saved bags, including those not brewed yet. Certification is based on what "
             "you entered, not independently verified. Blank/unknown is missing, not No; "
-            "blends can be mixed or partially documented."
+            "blends can be mixed or partially documented. The elevation basis explains "
+            "whether a value is usable, partially documented, ambiguous, or not recorded."
         ),
         mo.ui.table(_catalogue, selection=None, page_size=10),
     ])
@@ -1944,7 +1986,7 @@ def _(fmt, mo, pd, selected):
         "days_since_purchase": "Days since purchase",
         "days_since_thaw": "Days since thawing",
         "co2e_kg": "Recorded bean intensity (kg CO₂e/kg)",
-        "elevation_m": "Usable growing elevation (m)",
+        "elevation_m": "Parsed growing elevation (m)",
         "certification_status": "Certification status (at least partly recorded)",
         "price_per_100g": "Price per 100 g",
         "cost_per_brew": "Estimated bean cost",

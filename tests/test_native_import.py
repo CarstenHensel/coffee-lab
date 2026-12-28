@@ -150,6 +150,40 @@ class ImportTests(unittest.TestCase):
             d, _ = self.load(json.dumps(f).encode(), "no.json")
             self.assertEqual(d.certification_status.iloc[0], "No", raw)
 
+    def test_blend_with_one_reported_elevation(self):
+        f = fixture()
+        bag = f["BEANS"][0]
+        bag["beanMix"] = "BLEND"
+        bag["bean_information"] = [{"country": "Brazil", "elevation": "1250"}]
+        d, b = self.load(json.dumps(f).encode(), "blend.json")
+        self.assertEqual(d.elevation_m.iloc[0], 1250)
+        self.assertEqual(b.elevation_m.iloc[0], 1250)
+        self.assertEqual(d.elevation_basis.iloc[0], "Blend: single reported value")
+
+    def test_multiple_origin_elevation_coverage(self):
+        f = fixture()
+        bag = f["BEANS"][0]
+        bag["beanMix"] = "BLEND"
+        bag["bean_information"] = [
+            {"country": "Brazil", "elevation": "1250"},
+            {"country": "Colombia"},
+        ]
+        d, _ = self.load(json.dumps(f).encode(), "partial.json")
+        self.assertEqual(d.elevation_m.iloc[0], 1250)
+        self.assertEqual(d.elevation_basis.iloc[0], "Partial origin coverage")
+        bag["bean_information"][1]["elevation"] = "1,250 m"
+        d, _ = self.load(json.dumps(f).encode(), "shared.json")
+        self.assertEqual(d.elevation_m.iloc[0], 1250)
+        self.assertEqual(d.elevation_basis.iloc[0], "Same plotted value across origins")
+        bag["bean_information"][1]["elevation"] = "1500"
+        d, _ = self.load(json.dumps(f).encode(), "different.json")
+        self.assertTrue(d.elevation_m.isna().all())
+        self.assertEqual(d.elevation_basis.iloc[0], "Different origin elevations")
+        bag["bean_information"][1]["elevation"] = "5000 ft"
+        d, _ = self.load(json.dumps(f).encode(), "ambiguous.json")
+        self.assertTrue(d.elevation_m.isna().all())
+        self.assertEqual(d.elevation_basis.iloc[0], "Unparseable or ambiguous")
+
     def test_elevation_formats(self):
         f = fixture()
         bag = f["BEANS"][0]
