@@ -84,6 +84,31 @@ def _(io, json, pd, re, zipfile):
             cleaned.str.lower().isin(["", "-", "unknown", "invalid date", "nan", "none"])
         )
 
+    def parse_recipe(note):
+        """Identify one AP recipe anywhere in a comment, without guessing."""
+        if pd.isna(note):
+            return None, "No recipe ID"
+        text = str(note)
+        candidates = re.findall(
+            r"(?<![\w-])AP\s*[-‐‑–—]\s*([0-9]+)(?![\w-])",
+            text, flags=re.IGNORECASE,
+        )
+        # AP-1, AP-01 and ap-001 refer to the same recipe. Longer IDs
+        # are retained; do not treat the identifier as a number in analysis.
+        ids = sorted({"AP-" + (digits.lstrip("0") or "0").zfill(3) for digits in candidates})
+        if len(ids) == 1:
+            return ids[0], "Recorded"
+        if len(ids) > 1:
+            return None, "Multiple recipe IDs"
+
+        # Preserve the notebook's support for a different uppercase recipe prefix
+        # at the beginning of a comment, but avoid other arbitrary codes
+        # elsewhere in tasting notes.
+        legacy = re.match(r"^([A-Z]+)-(\d+)\b", text.strip())
+        if legacy and legacy.group(1).upper() != "AP":
+            return legacy.group(0), "Recorded"
+        return None, "No recipe ID"
+
     def seconds(series):
         # Beanconqueror exports numeric time in seconds. Also support HH:MM:SS.
         out = numeric(series)
@@ -459,8 +484,9 @@ def _(io, json, pd, re, zipfile):
         d["brew_time_s"] = seconds(col(raw, "Time"))
         d["rating"] = numeric(col(raw, "Rating")).where(lambda s: s.between(1, 10))
         d["notes"] = strings(col(raw, "Notes"))
-        # Optional recipe identifier from a note starting with "AP-01 — ...".
-        d["recipe"] = d["notes"].str.extract(r"^([A-Za-z]+-\d+)\b", expand=False)
+        recipe_tags = d["notes"].map(parse_recipe)
+        d["recipe"] = recipe_tags.map(lambda tag: tag[0]).astype("string")
+        d["recipe_status"] = recipe_tags.map(lambda tag: tag[1]).astype("string")
         d["archived"] = col(raw, "Archived").astype("string").str.lower().isin(["true", "1", "yes"])
         d["age_export"] = numeric(col(raw, "Bean Age"))
         d["water_ratio"] = d["water_g"] / d["dose_g"]
@@ -590,7 +616,7 @@ def _(alt, mo, pd, taste_statistics):
         return mo.md(f"*{message}*")
 
     def scatter(frame, x, label, color="bean"):
-        fields = list(dict.fromkeys(["bean", "date", "method", "grinder", x, "rating", color]))
+        fields = list(dict.fromkeys(["bean", "date", "method", "grinder", "recipe", x, "rating", color]))
         plot = frame[fields].dropna(subset=[x, "rating"]).copy()
         if plot.empty:
             return empty(f"No rated brews with a recorded {label.lower()}.")
@@ -599,6 +625,7 @@ def _(alt, mo, pd, taste_statistics):
             alt.Tooltip("date:T", title="Brewed", format="%d %b %Y %H:%M"),
             alt.Tooltip("method:N", title="Method"),
             alt.Tooltip("grinder:N", title="Grinder"),
+            alt.Tooltip("recipe:N", title="Recipe"),
             alt.Tooltip(field=x, type="quantitative", title=label, format=".2f"),
             alt.Tooltip("rating:Q", title="Rating", format=".1f"),
         ]
@@ -608,7 +635,7 @@ def _(alt, mo, pd, taste_statistics):
             .encode(
                 x=alt.X(field=x, type="quantitative", title=label, scale=alt.Scale(zero=False)),
                 y=alt.Y("rating:Q", title="Rating / 10", scale=alt.Scale(domain=[0, 10])),
-                color=alt.Color(field=color, type="nominal", title="Bean" if color == "bean" else color),
+                color=alt.Color(field=color, type="nominal", title={"bean": "Bean", "recipe": "Recipe"}.get(color, color)),
                 tooltip=tooltip,
             )
             .properties(width="container", height=290)
@@ -786,17 +813,224 @@ def _(mo):
     parameter_picker = mo.ui.dropdown(
         options=list(parameters), value="Grind setting", label="Brew parameter"
     )
+    parameter_color = mo.ui.dropdown(
+        options=["Coffee bean", "Recipe ID"], value="Coffee bean", label="Color by"
+    )
     mo.vstack([
         mo.md("## Brew optimization\nExplore rating vs. one variable; filter to one bean, method, grinder and recipe for a meaningful comparison."),
-        parameter_picker,
+        mo.hstack([parameter_picker, parameter_color], widths="equal"),
     ])
-    return parameter_picker, parameters
+    return parameter_color, parameter_picker, parameters
 
 
 @app.cell
-def _(parameter_picker, parameters, scatter, selected):
+def _(parameter_color, parameter_picker, parameters, scatter, selected):
     _x, _title = parameters[parameter_picker.value]
-    scatter(selected, _x, _title)
+    scatter(selected, _x, _title, color="recipe" if parameter_color.value == "Recipe ID" else "bean")
+    return
+
+
+@app.cell
+def _(pd):
+    def tagged_recipes(frame):
+        """Only brews with an unambiguous recipe ID enter recipe comparisons."""
+        out = frame.loc[frame["recipe_status"].eq("Recorded")].copy()
+        # Preserve nonnumeric grinder notations (e.g. 2.1.0 or 12 + 1).
+        # Canonicalize ordinary numeric settings so 42 and 42.0 are one group.
+        out["setting"] = out["grind_setting_raw"].fillna("Not recorded")
+        numeric = out["grind_setting"].notna()
+        out.loc[numeric, "setting"] = out.loc[numeric, "grind_setting"].map(lambda x: f"{x:g}")
+        return out
+
+    def recipe_statistics(frame, groups):
+        """Per-brew descriptive statistics, including unrated brew counts."""
+        def known(values):
+            return values.loc[~values.isin(["Not recorded", "Unknown bean"])].nunique()
+
+        return frame.groupby(groups, dropna=False, sort=True).agg(
+            brews=("rating", "size"),
+            rated=("rating", "count"),
+            mean=("rating", "mean"),
+            sd=("rating", "std"),
+            minimum=("rating", "min"),
+            maximum=("rating", "max"),
+            beans=("bean", known),
+            bags=("bean_id", "nunique"),
+            grinders=("grinder", known),
+            dose_g=("dose_g", "median"),
+            water_ratio=("water_ratio", "median"),
+            temperature_c=("temperature_c", "median"),
+            brew_time_s=("brew_time_s", "median"),
+        ).reset_index()
+
+    def grind_sort(value):
+        try:
+            number = float(value)
+            if pd.notna(number):
+                return (0, number, "")
+        except (TypeError, ValueError):
+            pass
+        return (1, 0, str(value))
+
+    return grind_sort, recipe_statistics, tagged_recipes
+
+
+@app.cell
+def _(alt, grind_sort, mo):
+    def recipe_heatmap(stats, horizontal, vertical, horizontal_title, vertical_title):
+        data = stats.loc[stats["rated"] > 0].copy()
+        if data.empty:
+            return mo.md("*No rated brews with this combination.*")
+        # Every cell is a mean of rated brews, not an average of recipe IDs.
+        data["label"] = data.apply(lambda row: f"{row['mean']:.1f} ({int(row['rated'])})", axis=1)
+        x_order = sorted(data[horizontal].unique().tolist(), key=grind_sort) if horizontal == "setting" else "ascending"
+        base = alt.Chart(data).encode(
+            x=alt.X(field=horizontal, type="nominal", title=horizontal_title, sort=x_order,
+                    axis=alt.Axis(labelAngle=-30, labelLimit=125)),
+            y=alt.Y(field=vertical, type="nominal", title=vertical_title, sort="ascending",
+                    axis=alt.Axis(labelLimit=180)),
+            tooltip=[
+                alt.Tooltip(field=horizontal, type="nominal", title=horizontal_title),
+                alt.Tooltip(field=vertical, type="nominal", title=vertical_title),
+                alt.Tooltip("mean:Q", title="Mean rating / 10", format=".2f"),
+                alt.Tooltip("rated:Q", title="Rated brews"),
+                alt.Tooltip("brews:Q", title="Total brews"),
+                alt.Tooltip("bags:Q", title="Distinct bags"),
+                alt.Tooltip("sd:Q", title="Rating SD", format=".2f"),
+            ],
+        )
+        rectangles = base.mark_rect(stroke="white", strokeWidth=1).encode(
+            color=alt.Color("mean:Q", title="Mean rating / 10", scale=alt.Scale(domain=[1, 10], scheme="viridis"),
+                            legend=alt.Legend(orient="bottom"))
+        )
+        # Keep all observations in the table if the chart has many columns;
+        # don't draw illegibly small text on a phone.
+        layers = [rectangles]
+        if data[horizontal].nunique() <= 6:
+            layers.append(base.mark_text(fontSize=11).encode(
+                text="label:N",
+                color=alt.condition("datum.mean < 5.5", alt.value("white"), alt.value("#172126")),
+            ))
+        return alt.layer(*layers).properties(width="container", height=max(85, 34*data[vertical].nunique()))
+
+    return (recipe_heatmap,)
+
+
+@app.cell
+def _(mo, recipe_heatmap, recipe_statistics, selected, tagged_recipes):
+    recipe_brews = tagged_recipes(selected)
+    _total = len(selected)
+    _tagged = len(recipe_brews)
+    _ambiguous = int(selected["recipe_status"].eq("Multiple recipe IDs").sum())
+    _summary = recipe_statistics(recipe_brews, ["recipe"])
+    _bean_stats = recipe_statistics(
+        recipe_brews.loc[~recipe_brews["bean"].isin(["Unknown bean", "Not recorded"])],
+        ["recipe", "bean"]
+    )
+    _columns = {
+        "recipe": "Recipe", "brews": "Brews", "rated": "Rated",
+        "mean": "Mean rating", "sd": "Rating SD", "minimum": "Min", "maximum": "Max",
+        "beans": "Distinct coffees", "bags": "Distinct bags", "grinders": "Distinct grinders",
+    }
+    mo.vstack([
+        mo.md("## Recipe experiments"),
+        mo.md(
+            f"**{_tagged} of {_total}** filtered brews have a recognized recipe ID "
+            f"· **{_ambiguous}** contain multiple distinct AP IDs and are excluded. "
+            "Use one ID per comment, e.g. `AP-001 — grind 42, balanced`. "
+            "The ID may appear anywhere in the comment."
+        ),
+        mo.md("### Recipe overview"),
+        mo.ui.table(_summary[list(_columns)].rename(columns=_columns).round({
+            "Mean rating": 2, "Rating SD": 2
+        }), selection=None, page_size=10) if not _summary.empty else mo.md("*No tagged brews yet.*"),
+        mo.md("### Recipe × coffee bean"),
+        recipe_heatmap(_bean_stats, "recipe", "bean", "Recipe ID", "Coffee"),
+        mo.md(
+            "Cells show the mean of rated brews, with the rated count in parentheses. "
+            "Each brew has equal weight; unrated brews count toward total brews only. "
+            "Rating SD is sample standard deviation and is undefined with one rating. "
+            "Recipe IDs are categorical labels, not numeric variables."
+        ),
+    ])
+    return (recipe_brews,)
+
+
+@app.cell
+def _(mo, recipe_brews):
+    # Grind clicks only have a meaning for a particular grinder; keep coffee
+    # and preparation method fixed as well. Include archived bags if filtered in.
+    _known = recipe_brews.loc[
+        ~recipe_brews["bean"].isin(["Unknown bean", "Not recorded"])
+        & recipe_brews["grinder"].ne("Not recorded")
+        & recipe_brews["method"].ne("Not recorded")
+    ]
+    _groups = _known.groupby(["bean", "grinder", "method"], sort=True).size().sort_values(ascending=False)
+    recipe_contexts = {}
+    for (_bean, _grinder, _method), _count in _groups.items():
+        _label = f"{_bean} · {_grinder} · {_method}"
+        # Defensive disambiguation for unusually named coffees/equipment.
+        while _label in recipe_contexts:
+            _label += " "
+        recipe_contexts[_label] = (_bean, _grinder, _method)
+    _options = list(recipe_contexts) or ["No complete setups"]
+    recipe_context_picker = mo.ui.dropdown(
+        options=_options, value=_options[0], label="Coffee · grinder · preparation method"
+    )
+    mo.vstack([
+        mo.md("### Recipe × grind setting"),
+        recipe_context_picker,
+        mo.md("Choose a coffee, grinder and preparation method to compare recipe-specific grind experiments."),
+    ])
+    return recipe_context_picker, recipe_contexts
+
+
+@app.cell
+def _(mo, recipe_brews, recipe_context_picker, recipe_contexts, recipe_heatmap, recipe_statistics):
+    _context = recipe_contexts.get(recipe_context_picker.value)
+    if _context is None:
+        _plot = mo.md("*Record the bean, grinder and preparation method to compare grind settings.*")
+    else:
+        _bean, _grinder, _method = _context
+        _focus = recipe_brews.loc[
+            recipe_brews["bean"].eq(_bean) & recipe_brews["grinder"].eq(_grinder)
+            & recipe_brews["method"].eq(_method) & recipe_brews["setting"].ne("Not recorded")
+        ]
+        _plot = recipe_heatmap(
+            recipe_statistics(_focus, ["recipe", "setting"]),
+            "setting", "recipe", "Grind setting (as logged)", "Recipe ID"
+        )
+    # Keep a flat, fully filterable view of all combinations under global
+    # filters, including nonnumeric settings and unrated experiments.
+    _variants = recipe_statistics(
+        recipe_brews, ["recipe", "bean", "grinder", "method", "setting"]
+    )
+    _columns = {
+        "recipe": "Recipe", "bean": "Coffee", "grinder": "Grinder",
+        "method": "Method", "setting": "Grind setting", "brews": "Brews", "rated": "Rated",
+        "mean": "Mean rating", "sd": "Rating SD", "bags": "Distinct bags",
+        "dose_g": "Median dose (g)", "water_ratio": "Median water/coffee (g/g)",
+        "temperature_c": "Median temperature (°C)", "brew_time_s": "Median brew time (s)",
+    }
+    mo.vstack([
+        _plot,
+        mo.md("### Experiment variants"),
+        mo.ui.table(
+            _variants[list(_columns)].rename(columns=_columns).round({
+                "Mean rating": 2, "Rating SD": 2, "Median dose (g)": 1,
+                "Median water/coffee (g/g)": 2, "Median temperature (°C)": 1,
+                "Median brew time (s)": 1,
+            }),
+            selection=None, page_size=10,
+        ) if not _variants.empty else mo.md("*No recipe variants yet.*"),
+        mo.md(
+            "A setup groups by logged coffee name, grinder and preparation method. "
+            "Different bags, temperatures, doses, water additions or other changes may "
+            "still confound ratings. Medians summarize recorded values only (mass-based "
+            "water ratios exclude native mL-only data). For stronger evidence, keep the "
+            "same bag and other settings fixed, repeat each setting, and compare the rated counts."
+        ),
+    ])
     return
 
 
@@ -824,6 +1058,7 @@ def _(mo, scatter, selected):
 def _(mo):
     taste_groups = {
         "Coffee bean": ("bean", "Coffee bean"),
+        "Recipe ID": ("recipe", "Recipe"),
         "Roaster": ("roaster", "Roaster"),
         "Roast level (app's numeric scale)": ("roast_level_label", "Roast level"),
         "Country / blend": ("country", "Country"),
@@ -2023,6 +2258,7 @@ def _(mo, selected):
         "method": "Method",
         "grinder": "Grinder",
         "recipe": "Recipe",
+        "recipe_status": "Recipe ID status",
         "grind_setting_raw": "Grind setting",
         "dose_g": "Dose (g)",
         "water_g": "Water (g)",

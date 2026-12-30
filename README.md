@@ -30,6 +30,35 @@ excluded. The bean catalogue explains the elevation basis.
 Blank or unknown certification is not interpreted as No; named
 certifications are recorded claims, not independently verified.
 
+## Recipe experiments
+
+Add one AP recipe identifier to each Beanconqueror brew comment
+(e.g. `AP-001 — grind 42, balanced` or `Recipe: AP-002`).
+The importer searches the whole note, accepts AP IDs case-insensitively,
+and normalizes AP-1, AP-01 and AP-001 to AP-001. Repeated mentions of the
+same ID are fine; comments with multiple distinct AP IDs are marked
+ambiguous and excluded from recipe comparisons. Legacy uppercase
+non-AP identifiers are still accepted at the start of a note.
+
+Use the recipe filter to limit the whole dashboard. The Recipe experiments
+section includes per-recipe rated and total brew counts, mean ratings,
+sample standard deviations, min/max ratings, coffee and grinder counts;
+a recipe-by-coffee heatmap; a recipe-by-grind-setting heatmap with a
+coffee/grinder/preparation-method selector; and a searchable table of
+recipe, coffee, grinder, method and setting combinations with median
+logged preparation parameters. Ratings use equal weight per rated brew.
+Unrated brews count toward sample totals but not rating means. Blank
+cells indicate no rated observations, not a rating of zero.
+
+In Brew optimization, choose Recipe ID as the color field to compare
+ratings with numeric grind settings, temperature, dose, time, and
+other recorded brew measurements. The existing taste-group ranking
+also supports recipes. Recipe IDs are categorical: their numbers do
+not have a meaningful correlation coefficient. Comparisons are
+descriptive; repeat settings with the same bag, grinder, method and
+other fixed variables to test an effect. Nonnumeric grind notations
+remain available in the recipe variants table and heatmap.
+
 ## Origin maps
 
 The Coffee origins section has a world country choropleth and a Brazil
