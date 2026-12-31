@@ -84,6 +84,32 @@ def _(io, json, pd, re, zipfile):
             cleaned.str.lower().isin(["", "-", "unknown", "invalid date", "nan", "none"])
         )
 
+    def beverage_yield_metrics(frame):
+        """Calculate comparable mass-balance proxies, without inferring additions."""
+        def positive_finite(series):
+            return series.where(series.gt(0) & series.lt(float("inf")))
+
+        water = positive_finite(frame["water_g"])
+        beverage = positive_finite(frame["beverage_g"])
+        dose = positive_finite(frame["dose_g"])
+        pair = water.notna() & beverage.notna()
+        above = pair & beverage.gt(water)
+        excluded = frame["notes"].str.contains(
+            r"(?<!\w)#yield-exclude(?![\w-])", case=False, regex=True, na=False
+        )
+        status = pd.Series("Usable mass pair", index=frame.index, dtype="string")
+        status.loc[~pair] = "Missing or invalid mass"
+        status.loc[above] = "Output exceeds reported water"
+        status.loc[excluded] = "Excluded by comment"
+        usable = pair & ~above & ~excluded
+        loss = (water - beverage).where(usable)
+        return pd.DataFrame({
+            "beverage_recovery_pct": (100 * beverage / water).where(usable),
+            "apparent_loss_g": loss,
+            "apparent_retention_g_per_g": loss / dose,
+            "yield_status": status,
+        }, index=frame.index)
+
     def parse_recipe(note):
         """Identify one AP recipe anywhere in a comment, without guessing."""
         if pd.isna(note):
@@ -491,6 +517,7 @@ def _(io, json, pd, re, zipfile):
         d["age_export"] = numeric(col(raw, "Bean Age"))
         d["water_ratio"] = d["water_g"] / d["dose_g"]
         d["beverage_ratio"] = d["beverage_g"] / d["dose_g"]
+        d = d.join(beverage_yield_metrics(d))
         d = d.merge(b, on="bean_id", how="left", validate="many_to_one")
         d["bean"] = d["bean"].fillna(d["bag_name"]).fillna("Unknown bean")
         for name in ["roaster", "country", "region", "processing", "method", "grinder", "recipe"]:
@@ -809,6 +836,9 @@ def _(mo):
         "Coffee dose": ("dose_g", "Dry coffee (g)"),
         "Water amount": ("water_g", "Water (g)"),
         "Beverage-to-coffee ratio": ("beverage_ratio", "Beverage / dry coffee (g/g)"),
+        "Beverage recovery": ("beverage_recovery_pct", "Beverage recovery (%)"),
+        "Apparent loss": ("apparent_loss_g", "Apparent loss (g)"),
+        "Apparent retention": ("apparent_retention_g_per_g", "Apparent retention (g/g)"),
     }
     parameter_picker = mo.ui.dropdown(
         options=list(parameters), value="Grind setting", label="Brew parameter"
@@ -859,6 +889,9 @@ def _(pd):
             grinders=("grinder", known),
             dose_g=("dose_g", "median"),
             water_ratio=("water_ratio", "median"),
+            yield_pairs=("beverage_recovery_pct", "count"),
+            recovery=("beverage_recovery_pct", "median"),
+            retention=("apparent_retention_g_per_g", "median"),
             temperature_c=("temperature_c", "median"),
             brew_time_s=("brew_time_s", "median"),
         ).reset_index()
@@ -1010,6 +1043,8 @@ def _(mo, recipe_brews, recipe_context_picker, recipe_contexts, recipe_heatmap, 
         "method": "Method", "setting": "Grind setting", "brews": "Brews", "rated": "Rated",
         "mean": "Mean rating", "sd": "Rating SD", "bags": "Distinct bags",
         "dose_g": "Median dose (g)", "water_ratio": "Median water/coffee (g/g)",
+        "yield_pairs": "Usable yield pairs", "recovery": "Median recovery (%)",
+        "retention": "Median retention (g/g)",
         "temperature_c": "Median temperature (°C)", "brew_time_s": "Median brew time (s)",
     }
     mo.vstack([
@@ -1019,6 +1054,7 @@ def _(mo, recipe_brews, recipe_context_picker, recipe_contexts, recipe_heatmap, 
             _variants[list(_columns)].rename(columns=_columns).round({
                 "Mean rating": 2, "Rating SD": 2, "Median dose (g)": 1,
                 "Median water/coffee (g/g)": 2, "Median temperature (°C)": 1,
+                "Median recovery (%)": 1, "Median retention (g/g)": 2,
                 "Median brew time (s)": 1,
             }),
             selection=None, page_size=10,
@@ -1030,6 +1066,215 @@ def _(mo, recipe_brews, recipe_context_picker, recipe_contexts, recipe_heatmap, 
             "water ratios exclude native mL-only data). For stronger evidence, keep the "
             "same bag and other settings fixed, repeat each setting, and compare the rated counts."
         ),
+    ])
+    return
+
+
+@app.cell
+def _(pd):
+    def yield_group_statistics(frame, group, metric):
+        """Describe the distribution of eligible brew-level measurements."""
+        values = frame[[group, metric]].dropna(subset=[group, metric])
+        values = values.loc[~values[group].isin(["Not recorded", "Unknown bean"])]
+        return values.groupby(group, sort=True)[metric].agg(
+            mean="mean", median="median", sd="std", n="count",
+            minimum="min", maximum="max",
+        ).reset_index()
+
+    def yield_overview(frame):
+        """Per-brew means/medians, not ratios of totals or imputed values."""
+        beverage_basis = ~frame["yield_status"].isin([
+            "Output exceeds reported water", "Excluded by comment",
+        ])
+        fields = [
+            ("Water / coffee (g/g)", frame["water_ratio"]),
+            ("Beverage / coffee (g/g)", frame.loc[beverage_basis, "beverage_ratio"]),
+            ("Beverage recovery (%)", frame["beverage_recovery_pct"]),
+            ("Apparent loss (g)", frame["apparent_loss_g"]),
+            ("Apparent retention (g/g)", frame["apparent_retention_g_per_g"]),
+        ]
+        return pd.DataFrame([
+            {
+                "Metric": label, "Brews": int(values.count()),
+                "Mean": values.mean(), "Median": values.median(), "SD": values.std(),
+                "Min": values.min(), "Max": values.max(),
+            }
+            for label, series in fields
+            for values in [series.replace([float("inf"), -float("inf")], float("nan")).dropna()]
+        ], columns=["Metric", "Brews", "Mean", "Median", "SD", "Min", "Max"])
+
+    return yield_group_statistics, yield_overview
+
+
+@app.cell
+def _(alt, empty, pd, yield_group_statistics):
+    def yield_group_chart(frame, group, metric, label):
+        stats = yield_group_statistics(frame, group, metric)
+        if stats.empty:
+            return empty(f"No eligible measurements with a recorded {'recipe' if group == 'recipe' else 'coffee'}.")
+        stats["group_label"] = stats[group].astype(str) + " (n=" + stats["n"].astype(str) + ")"
+        base = alt.Chart(stats).encode(
+            y=alt.Y("group_label:N", title=None, sort=alt.SortField(field="mean", order="descending")),
+            tooltip=[
+                alt.Tooltip(field=group, type="nominal", title="Recipe" if group == "recipe" else "Coffee"),
+                alt.Tooltip("mean:Q", title="Mean", format=".2f"),
+                alt.Tooltip("median:Q", title="Median", format=".2f"),
+                alt.Tooltip("sd:Q", title="Sample SD", format=".2f"),
+                alt.Tooltip("n:Q", title="Brews"),
+                alt.Tooltip("minimum:Q", title="Minimum", format=".2f"),
+                alt.Tooltip("maximum:Q", title="Maximum", format=".2f"),
+            ],
+        )
+        scale = alt.Scale(zero=False)
+        spans = base.mark_rule(color="#A2A8AC", strokeWidth=3).encode(
+            x=alt.X("minimum:Q", title=label, scale=scale), x2="maximum:Q",
+        )
+        means = base.mark_point(filled=True, color="#B87842", size=100).encode(
+            x=alt.X("mean:Q", title=label, scale=scale)
+        )
+        return (spans + means).properties(width="container", height=max(95, 35*len(stats)))
+
+    def yield_measurement_plot(frame, x, y, x_label, y_label, color="recipe", temporal=False):
+        fields = list(dict.fromkeys([
+            x, y, color, "recipe", "bean", "grinder", "method", "date", "dose_g",
+            "water_g", "beverage_g", "rating", "grind_setting_raw", "temperature_c",
+        ]))
+        plot = frame[fields].dropna(subset=[x, y]).copy()
+        if plot.empty:
+            return empty(f"No eligible brews with recorded {x_label.lower()} and {y_label.lower()}.")
+        x_encoding = (
+            alt.X(field=x, type="temporal", title=x_label, axis=alt.Axis(format="%d %b"))
+            if temporal else alt.X(field=x, type="quantitative", title=x_label, scale=alt.Scale(zero=False))
+        )
+        return alt.Chart(plot).mark_circle(size=85, opacity=0.72, stroke="white", strokeWidth=0.5).encode(
+            x=x_encoding,
+            y=alt.Y(field=y, type="quantitative", title=y_label, scale=alt.Scale(zero=False)),
+            color=alt.Color(field=color, type="nominal", title="Recipe" if color == "recipe" else "Coffee"),
+            tooltip=[
+                alt.Tooltip("date:T", title="Brewed", format="%d %b %Y %H:%M"),
+                alt.Tooltip("bean:N", title="Coffee"),
+                alt.Tooltip("recipe:N", title="Recipe"),
+                alt.Tooltip("method:N", title="Method"),
+                alt.Tooltip("grinder:N", title="Grinder"),
+                alt.Tooltip("grind_setting_raw:N", title="Grind setting"),
+                alt.Tooltip("dose_g:Q", title="Dose (g)", format=".1f"),
+                alt.Tooltip("temperature_c:Q", title="Temperature (°C)", format=".1f"),
+                alt.Tooltip("water_g:Q", title="Water (g)", format=".1f"),
+                alt.Tooltip("beverage_g:Q", title="Beverage (g)", format=".1f"),
+                alt.Tooltip(field=y, type="quantitative", title=y_label, format=".2f"),
+            ],
+        ).properties(width="container", height=260).interactive()
+
+    def water_balance_plot(frame):
+        # Show even flagged pairs (including beverage > water) for diagnosis.
+        fields = ["water_g", "beverage_g", "yield_status", "date", "bean", "recipe", "method"]
+        data = frame[fields].dropna(subset=["water_g", "beverage_g"]).copy()
+        data = data.loc[
+            data["water_g"].between(0, float("inf"), inclusive="neither")
+            & data["beverage_g"].between(0, float("inf"), inclusive="neither")
+        ]
+        if data.empty:
+            return empty("No brews with both water and beverage mass recorded in grams.")
+        maximum = float(data[["water_g", "beverage_g"]].max().max())
+        limit = max(maximum*1.05, 1)
+        x = alt.X("water_g:Q", title="Water input (g)", scale=alt.Scale(domain=[0, limit]))
+        y = alt.Y("beverage_g:Q", title="Beverage output (g)", scale=alt.Scale(domain=[0, limit]))
+        diagonal = alt.Chart(pd.DataFrame({"water_g": [0, limit], "beverage_g": [0, limit]})).mark_line(
+            color="#999999", strokeDash=[5, 4]
+        ).encode(x=x, y=y)
+        dots = alt.Chart(data).mark_circle(size=85, opacity=0.78, stroke="white", strokeWidth=0.6).encode(
+            x=x, y=y,
+            color=alt.Color("yield_status:N", title="Measurement basis", scale=alt.Scale(
+                domain=["Usable mass pair", "Output exceeds reported water", "Excluded by comment"],
+                range=["#799680", "#D07647", "#7268A6"],
+            ), legend=alt.Legend(orient="bottom")),
+            tooltip=[
+                alt.Tooltip("date:T", title="Brewed", format="%d %b %Y %H:%M"),
+                alt.Tooltip("bean:N", title="Coffee"),
+                alt.Tooltip("recipe:N", title="Recipe"),
+                alt.Tooltip("method:N", title="Method"),
+                alt.Tooltip("water_g:Q", title="Water (g)", format=".1f"),
+                alt.Tooltip("beverage_g:Q", title="Beverage (g)", format=".1f"),
+                alt.Tooltip("yield_status:N", title="Measurement basis"),
+            ],
+        )
+        return (diagonal + dots).properties(width="container", height=300)
+
+    return water_balance_plot, yield_group_chart, yield_measurement_plot
+
+
+@app.cell
+def _(mo, selected, yield_overview):
+    _summary = yield_overview(selected)
+    _usable = int(selected["yield_status"].eq("Usable mass pair").sum())
+    _above = int(selected["yield_status"].eq("Output exceeds reported water").sum())
+    _excluded = int(selected["yield_status"].eq("Excluded by comment").sum())
+    _missing = int(selected["yield_status"].eq("Missing or invalid mass").sum())
+    yield_brews = selected.loc[selected["yield_status"].eq("Usable mass pair")].copy()
+    _grinders = yield_brews.loc[
+        yield_brews["grinder"].ne("Not recorded") & yield_brews["grind_setting"].notna(),
+        "grinder",
+    ].value_counts().index.tolist()
+    yield_grinder_picker = mo.ui.dropdown(
+        options=_grinders or ["No numeric grind data"],
+        value=_grinders[0] if _grinders else "No numeric grind data",
+        label="Grinder (retention plot)",
+    )
+    mo.vstack([
+        mo.md("## Beverage yield & retention"),
+        mo.md(
+            f"**{_usable} of {len(selected)}** filtered brews have a usable water/beverage mass pair. "
+            f"Missing/invalid mass: **{_missing}** · output exceeds reported water: **{_above}** "
+            f"· excluded by comment: **{_excluded}**."
+        ),
+        mo.ui.table(_summary.round(2), selection=None, pagination=False),
+        mo.md(
+            "Per-brew statistics: recovery = 100 × beverage / water; apparent loss = water − beverage; "
+            "apparent retention = (water − beverage) / dry coffee. SD is the sample standard deviation. "
+            "These are mass-balance proxies, not true water retention or extraction yield. "
+            "Water / coffee uses all valid input/dose measurements. Beverage / coffee excludes flagged "
+            "brews, but can be computed without a recorded water mass."
+        ),
+        mo.md(
+            "For comparable measurements, log water used for brewing and beverage mass immediately after "
+            "pressing, before bypass, milk or ice. Coffee Lab cannot infer that measurement stage from "
+            "the export. Add `#yield-exclude` to comments for brews with incomparable measurements; "
+            "those brews remain in ratings and the raw mass plot. Native mL-only quantities are "
+            "not treated as grams."
+        ),
+        mo.md("### Apparent retention versus grind setting"),
+        yield_grinder_picker,
+        mo.md("Compare within the same grinder, and use the global coffee, recipe and method filters to hold other conditions fixed."),
+    ])
+    return yield_brews, yield_grinder_picker
+
+
+@app.cell
+def _(mo, scatter, selected, water_balance_plot, yield_brews, yield_grinder_picker, yield_group_chart, yield_measurement_plot):
+    _grind = yield_brews.loc[yield_brews["grinder"].eq(yield_grinder_picker.value)]
+    _ratio_data = selected.loc[~selected["yield_status"].isin([
+        "Output exceeds reported water", "Excluded by comment",
+    ])]
+    mo.vstack([
+        yield_measurement_plot(
+            _grind, "grind_setting", "apparent_retention_g_per_g",
+            "Numeric grind setting", "Apparent retention (g/g)", color="recipe",
+        ),
+        mo.md("### Beverage recovery by recipe"),
+        yield_group_chart(yield_brews, "recipe", "beverage_recovery_pct", "Mean beverage recovery (%)"),
+        mo.md("### Apparent retention by coffee"),
+        yield_group_chart(yield_brews, "bean", "apparent_retention_g_per_g", "Mean apparent retention (g/g)"),
+        mo.md("Dots are group means, lines span observed min–max (not confidence intervals), and n counts recorded measurements."),
+        mo.md("### Water input versus beverage output"),
+        water_balance_plot(selected),
+        mo.md("Dashed line: beverage = water. Points above it may reflect additions, measurement conventions or logging errors; they are excluded from recovery/retention summaries."),
+        mo.md("### Beverage recovery over time"),
+        yield_measurement_plot(
+            yield_brews, "date", "beverage_recovery_pct", "Brew date",
+            "Beverage recovery (%)", temporal=True,
+        ),
+        mo.md("### Beverage-to-coffee ratio versus rating"),
+        scatter(_ratio_data, "beverage_ratio", "Beverage / dry coffee (g/g)", color="recipe"),
     ])
     return
 
@@ -2216,6 +2461,11 @@ def _(fmt, mo, pd, selected):
         "temperature_c": "Temperature (°C)",
         "brew_time_s": "Logged brew time (s)",
         "beverage_g": "Beverage (g)",
+        "water_ratio": "Water / coffee (g/g)",
+        "beverage_ratio": "Beverage / coffee (g/g)",
+        "beverage_recovery_pct": "Usable beverage recovery (%)",
+        "apparent_loss_g": "Usable apparent loss (g)",
+        "apparent_retention_g_per_g": "Usable apparent retention (g/g)",
         "bean_age_days": "Days since roasting",
         "days_open": "Days since opening",
         "days_since_purchase": "Days since purchase",
@@ -2263,6 +2513,12 @@ def _(mo, selected):
         "dose_g": "Dose (g)",
         "water_g": "Water (g)",
         "water_ratio": "Water / coffee",
+        "beverage_g": "Beverage (g)",
+        "beverage_ratio": "Beverage / coffee",
+        "beverage_recovery_pct": "Recovery (%)",
+        "apparent_loss_g": "Apparent loss (g)",
+        "apparent_retention_g_per_g": "Apparent retention (g/g)",
+        "yield_status": "Yield measurement basis",
         "temperature_c": "Temp (°C)",
         "brew_time_s": "Time (s)",
         "rating": "Rating",
@@ -2280,7 +2536,11 @@ def _(mo, selected):
     }
     _display = selected.sort_values("date", ascending=False)[list(_table_columns)].rename(
         columns=_table_columns
-    ).round({"Water / coffee": 2, "Cost (R$)": 2, "Allocated g CO₂e": 1})
+    ).round({
+        "Water / coffee": 2, "Beverage / coffee": 2, "Recovery (%)": 1,
+        "Apparent loss (g)": 1, "Apparent retention (g/g)": 2,
+        "Cost (R$)": 2, "Allocated g CO₂e": 1,
+    })
     mo.vstack([
         mo.md("## Brew explorer"),
         mo.ui.table(_display, selection=None, page_size=10),

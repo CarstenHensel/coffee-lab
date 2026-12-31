@@ -59,6 +59,45 @@ descriptive; repeat settings with the same bag, grinder, method and
 other fixed variables to test an effect. Nonnumeric grind notations
 remain available in the recipe variants table and heatmap.
 
+## Beverage yield and retention
+
+The Beverage yield & retention section summarizes brew-level ratios and
+mass-balance proxies (sample counts, means, medians, sample standard
+deviations, ranges), then shows:
+
+- apparent retention versus numeric grind setting, with a grinder selector;
+- beverage recovery by recipe and apparent retention by coffee (mean and
+  observed min–max, not confidence intervals);
+- water input versus beverage output, with the equal-mass diagonal;
+- beverage recovery over time and beverage-to-coffee ratio versus rating.
+
+Calculations use dry coffee dose D, brewing water W and beverage output B,
+all in grams. Brew ratio is W/D; beverage-to-coffee ratio is B/D;
+beverage recovery is 100 × B/W (%); apparent loss is W−B (g);
+apparent retention is (W−B)/D (g/g). The last three are not extraction
+yield or direct measurements of absorbed water. They include effects
+of evaporation, spillage, dissolved coffee solids and retained liquid.
+Recovery and apparent loss do not require a recorded dose. Statistics
+are per-brew, not ratios of summed masses; unrated brews are included.
+
+Use the measured beverage before adding bypass water, milk or ice
+and record water used for brewing. The export does not identify the
+measurement stage. If a brew's measurements are not comparable, add
+`#yield-exclude` to its comment. The tag excludes that brew from yield
+comparisons, not normal ratings. Positive mass pairs with B > W are
+also excluded from recovery and retention; the raw observations remain
+visible in the water/output plot, and their measurement basis is shown
+in the brew explorer. Missing/invalid mass is not treated as zero.
+The beverage/coffee summary can use B and D without W, except for
+explicitly flagged brews. The existing logged beverage/dose ratio is
+unchanged and may represent a finished drink in the brew explorer.
+Native mL-only measurements remain excluded from gram-based analysis;
+Excel exports lack units and are assumed to be in grams as before.
+
+The Brew optimization selector includes the three new yield metrics.
+The recipe variants table includes eligible-pair counts and median
+recovery/retention. All plots respect the dashboard's brew filters.
+
 ## Origin maps
 
 The Coffee origins section has a world country choropleth and a Brazil
